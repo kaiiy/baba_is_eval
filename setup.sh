@@ -26,15 +26,9 @@ fi
 
 echo "Setting up modification..."
 
-# Clear the commands directory
-echo "Clearing commands directory..."
-if [[ -d "$SCRIPT_DIR/commands" ]]; then
-    rm -rf "$SCRIPT_DIR/commands"/*
-    echo "✓ Commands directory cleared"
-else
-    echo "Warning: Commands directory not found, creating it..."
-    mkdir -p "$SCRIPT_DIR/commands"
-fi
+# Keep old command files: io.lua resumes after the last one it ran, and clearing them would let a stale
+# last_processed in the settings file make new commands look already done
+mkdir -p "$SCRIPT_DIR/commands"
 
 # Copy io.lua to the Lua directory
 echo "Copying io.lua to Lua directory..."

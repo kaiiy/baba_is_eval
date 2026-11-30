@@ -1,204 +1,217 @@
 from mcp.server.fastmcp import FastMCP
 import os
 import configparser
-import pyautogui
+import subprocess
+import sys
 import time
 import json
 
-STATE_PATH = os.path.join(os.path.dirname(__file__), "..", "Worlds", "baba", "world_data.txt")
-COMMANDS_DIR = os.path.join(os.path.dirname(__file__), "commands")
-HELP_RULES_PATH = os.path.join(os.path.dirname(__file__), "help_rules.json")
+# abspath keeps the path a symlinked checkout was opened through, so ".." still means the game's Data folder
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WORLDS_DIR = os.path.normpath(os.path.join(BASE_DIR, "..", "Worlds"))
+# io.lua writes small status values to the game's settings file, the only storage that also works on menus.
+# ponytail: only the macOS location is known; set BABA_SETTINGS_PATH elsewhere
+SETTINGS_PATH = os.environ.get(
+    "BABA_SETTINGS_PATH", os.path.expanduser("~/Library/Application Support/Baba_Is_You/SettingsC.txt")
+)
+COMMANDS_DIR = os.path.join(BASE_DIR, "commands")
+HELP_RULES_PATH = os.path.join(BASE_DIR, "help_rules.json")
 
-# State tracking for last entered level/world
-last_level = None
-last_world = None
-current_level_moves = []  # Track movement sequence for current level
+# Movement commands understood by the game's command() function, plus undo
+COMMAND_LIST = ["right", "up", "left", "down", "idle", "undo"]
+
+# macOS virtual key codes for keys sent to menus and dialogs
+MAC_KEY_CODES = {"space": 49, "return": 36, "escape": 53}
+
+DIRECTIONS = {"right": 0, "up": 1, "left": 2, "down": 3}
 
 
-def click_to_focus_game():
-    """Click on game window to focus it"""
-    pyautogui.click(800, 500)
-    return False
+def log(message):
+    # stdout carries the MCP protocol, so diagnostics go to stderr
+    print(message, file=sys.stderr)
 
 
-def reverse_movement_commands(commands):
-    """Reverse a list of movement commands to backtrack."""
-    reverse_map = {"right": "left", "left": "right", "up": "down", "down": "up"}
-    # Reverse the list and map each command to its opposite
-    return [reverse_map.get(cmd, cmd) for cmd in reversed(commands)]
+def read_ini(path):
+    config = configparser.ConfigParser(interpolation=None, strict=False)
+    config.read(path, encoding="utf-8")
+    return config
+
+
+def read_status(key, default=""):
+    return read_ini(SETTINGS_PATH).get("baba_is_eval", key, fallback=default)
+
+
+def read_config():
+    """The board dump lives in the current world's (level pack's) data file."""
+    world = read_status("world") or "baba"
+    return read_ini(os.path.join(WORLDS_DIR, world, "world_data.txt"))
+
+
+def lua_string(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
 
 
 def get_next_command_file():
-    k = 0
-    while True:
-        path = os.path.join(COMMANDS_DIR, f"{k}.lua")
-        if not os.path.exists(path):
-            return path
-        k += 1
+    os.makedirs(COMMANDS_DIR, exist_ok=True)
+    # Same rule as io.lua: the next number is one past the highest existing file
+    numbers = [int(name[:-4]) for name in os.listdir(COMMANDS_DIR) if name.endswith(".lua") and name[:-4].isdigit()]
+    return os.path.join(COMMANDS_DIR, f"{max(numbers, default=-1) + 1}.lua")
 
 
-def write_command_sequence(commands):
-    """Write a sequence of movement commands to the command file."""
+def run_lua(lines, max_wait_time=10, activate=False):
+    """Write Lua lines as the next command file, wait for io.lua to run it, and return its result message.
+    activate: bring the game to the front first; menus and the editor pause while the game is in the background."""
+    if activate:
+        activate_game()
     command_file = get_next_command_file()
+    number = int(os.path.basename(command_file).split(".")[0])
     with open(command_file, "w", encoding="utf-8") as f:
-        f.write("\n".join([f'command("{cmd}",1)' for cmd in commands]) + "\n")
-    return command_file
+        f.write("\n".join(lines) + "\n")
+    log(f"Wrote {command_file}")
 
-
-def execute_control_file_and_wait(command_file_path, max_wait_time=10):
-    """Write commands to a control file and wait for processing, returning the new game state."""
-    command_file_number = int(os.path.basename(command_file_path).split(".")[0])
-    print(f"Writing commands to {command_file_path}")
-
-    # Wait for the command file to be processed
-    wait_interval = 0.1
-    start_time = time.time()
-
-    while time.time() - start_time < max_wait_time:
+    deadline = time.time() + max_wait_time
+    while time.time() < deadline:
         try:
-            config = configparser.ConfigParser()
-            config.read(STATE_PATH, encoding="utf-8")
-
-            # Check if the command file has been processed
-            if "file" in config and "last_processed" in config["file"]:
-                last_processed = int(config["file"]["last_processed"])
-                if last_processed >= command_file_number:
-                    # Command has been processed, return the new game state
-                    return get_game_state()
-
-            time.sleep(wait_interval)
-        except Exception:
-            # If there's an error reading the config, continue waiting
-            time.sleep(wait_interval)
-
-    # If we've waited too long, return the current state anyway
-    return get_game_state()
+            if int(read_status("last_processed", "-1")) >= number:
+                return read_status("result", "ok")
+        except ValueError:
+            pass  # file is being rewritten by the game
+        time.sleep(0.1)
+    return "error: the game did not run the command in time (is it running, past the title screen, with io.lua installed?)"
 
 
-def _enter_level(level: str, world: str = "top"):
-    click_to_focus_game()
-    global last_level, last_world, current_level_moves
-    sequence = []
-    if world == "top":
-        if level.isnumeric():
-            level_num = int(level)
-            if level_num >= 1:
-                sequence += ["right", "up", "up"]
-            level_moves = {
-                2: ["up"],
-                3: ["right"],
-                4: ["up", "right"],
-                5: ["up", "up"],
-                6: ["up", "right", "right"],
-                7: ["up", "up", "right"],
-            }
-            if level_num in level_moves:
-                sequence += level_moves[level_num]
-    # Separate movement and non-movement commands
-    movement_cmds = [cmd for cmd in sequence if cmd in COMMAND_LIST]
-    # Store the movement sequence for later reversal
-    current_level_moves = movement_cmds.copy()
-    if movement_cmds:
-        write_command_sequence(movement_cmds)
+def wait_for_load(old_loads, max_wait_time=10):
+    """Wait until io.lua reports that a level or map finished loading (transitions take a few seconds)."""
+    deadline = time.time() + max_wait_time
+    while time.time() < deadline:
+        if read_status("loads") != old_loads:
+            return True
+        time.sleep(0.2)
+    return False
 
-    # For entering, use pyautogui directly with retry logic
-    time.sleep(1)
-    level_entered = False
-    for attempt in range(2):
-        print(f"Enter attempt {attempt + 1}/2")
 
-        # Try the enter sequence
-        for _ in range(3):
-            pyautogui.press("enter")
+def game_pid():
+    result = subprocess.run(["pgrep", "-x", "Chowdren"], capture_output=True, text=True)
+    pids = result.stdout.split()
+    return int(pids[0]) if pids else None
 
-        # Wait for the level to potentially load
-        time.sleep(1)
 
-    level_entered = True
+def activate_game():
+    """Bring the game to the front: it only reads keys, and only runs menus, while it is the active app."""
+    pid = game_pid()
+    if pid is None:
+        raise RuntimeError("game process (Chowdren) not found")
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            ["osascript", "-e", f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"could not bring the game to the front (Accessibility permission?): {result.stderr.strip()}")
+        time.sleep(0.3)
+    return pid
 
-    # If level entry was successful, write level_won as false
-    if level_entered:
-        config = configparser.ConfigParser()
-        config.read(STATE_PATH, encoding="utf-8")
 
-        # Set level_won to false
-        config["status"]["level_won"] = "false"
+def post_game_key(pid, keycode, char=None):
+    import Quartz  # installed with pyautogui on macOS
 
-        # Write the updated config back to the file
-        with open(STATE_PATH, "w", encoding="utf-8") as f:
-            config.write(f)
+    for down in (True, False):
+        event = Quartz.CGEventCreateKeyboardEvent(None, keycode, down)
+        if char is not None:
+            Quartz.CGEventKeyboardSetUnicodeString(event, len(char.encode("utf-16-le")) // 2, char)
+        Quartz.CGEventPostToPid(pid, event)
+        time.sleep(0.08)  # hold long enough for the game to see the key on a frame
+    time.sleep(0.05)
 
-    last_level = level
-    last_world = world
-    return f"Entered level {level}."
+
+def press_game_key(key):
+    """Send a key press to the game only, never to whatever app happens to be in front."""
+    pid = activate_game()
+    if sys.platform == "darwin":
+        post_game_key(pid, MAC_KEY_CODES[key])
+    else:
+        # ponytail: other platforms still rely on the game window having focus
+        import pyautogui
+
+        pyautogui.press(key)
+
+
+def type_game_text(text):
+    """Type text into the game's text input dialog, then confirm it with Return."""
+    pid = activate_game()
+    if sys.platform == "darwin":
+        for char in text:
+            post_game_key(pid, 0, char)
+        post_game_key(pid, MAC_KEY_CODES["return"])
+    else:
+        import pyautogui
+
+        pyautogui.write(text)
+        pyautogui.press("enter")
 
 
 # Create an MCP server
 mcp = FastMCP("Baba is Eval")
 
-# Command mapping (reused from io.py)
-COMMAND_LIST = [
-    "right",
-    "up",
-    "left",
-    "down",
-    "idle",
-    "undo",
-    "quit",
-    "restart_instant",
-]
-
 
 def read_world_state():
-    config = configparser.ConfigParser()
-    config.read(STATE_PATH, encoding="utf-8")
+    config = read_config()
 
-    # Get the state section and parse the units
-    state_data = config["state"]["state"]
     # Each unit is separated by '€', each field by '|'
-    units = [unit.split("|") for unit in state_data.split("€") if unit]
+    units = [unit.split("|") for unit in config["state"]["state"].split("€") if unit]
+    parsed_units = [
+        {"UNITNAME": unit[1], "XPOS": int(unit[3]), "YPOS": int(unit[4]), "ZLAYER": int(unit[7])}
+        for unit in units
+        if len(unit) >= 21
+    ]
 
-    # Convert the raw data into a list of dictionaries with proper field names
-    parsed_units = []
-    for unit in units:
-        if len(unit) >= 21:  # Ensure we have all required fields
-            parsed_unit = {
-                "key": unit[0],
-                "UNITNAME": unit[1],
-                "UNITTYPE": unit[2],
-                "XPOS": unit[3],
-                "YPOS": unit[4],
-                "DIR": unit[5],
-                "VISUALDIR": unit[6],
-                "ZLAYER": unit[7],
-                "MOVED": unit[8],
-                "EFFECT": unit[9],
-                "COLOUR": unit[10],
-                "VISUALSTYLE": unit[11],
-                "VISUALLEVEL": unit[12],
-                "CLEARCOLOUR": unit[13],
-                "DECOR": unit[14],
-                "ONLINE": unit[15],
-                "COMPLETED": unit[16],
-                "EFFECTCOUNT": unit[17],
-                "FLOAT": unit[18],
-                "A": unit[19],
-                "ID": unit[20],
-            }
-            parsed_units.append(parsed_unit)
-
-    # Read room size information
     room_size = None
     try:
-        room_size_data = config["state"]["room_size"]
-        room_size_parts = room_size_data.split("|")
-        if len(room_size_parts) == 2:
-            room_size = (int(room_size_parts[0]), int(room_size_parts[1]))
+        width, height = config["state"]["room_size"].split("|")
+        room_size = (int(width), int(height))
     except (KeyError, ValueError):
-        # If room size is not available, we'll compute it from units
         pass
 
-    return parsed_units, room_size
+    levels = []
+    for entry in config.get("state", "levels", fallback="").split("€"):
+        parts = entry.split("|")
+        if len(parts) == 7:
+            file, name, lnum, ltype, completed, x, y = parts
+            levels.append({"file": file, "name": name, "number": lnum if ltype == "0" else "",
+                           "cleared": completed == "3", "x": x, "y": y})
+
+    return parsed_units, room_size, levels
+
+
+def render_grid(units, room_size):
+    if room_size is not None:
+        min_x, min_y = 1, 1  # Trim one space from each edge
+        max_x, max_y = room_size[0] - 2, room_size[1] - 2
+    else:
+        if not units:
+            return "No units found and no room size available."
+        min_x = min(u["XPOS"] for u in units) + 1
+        max_x = max(u["XPOS"] for u in units) - 1
+        min_y = min(u["YPOS"] for u in units) + 1
+        max_y = max(u["YPOS"] for u in units) - 1
+
+    # (x, y) -> names sorted by z-layer, stacked objects shown as z1<z2<z99
+    pos_map = {}
+    for u in units:
+        pos_map.setdefault((u["XPOS"], u["YPOS"]), []).append((u["ZLAYER"], u["UNITNAME"]))
+
+    def cell(x, y):
+        return "<".join(name for z, name in sorted(pos_map.get((x, y), [])))
+
+    first_col_width = max(len("y/x"), len(str(max_y)))
+    col_widths = {x: max([5] + [len(cell(x, y)) for y in range(min_y, max_y + 1)]) for x in range(min_x, max_x + 1)}
+
+    lines = [" | ".join(["y/x".ljust(first_col_width)] + [f"{x}".center(col_widths[x]) for x in range(min_x, max_x + 1)])]
+    lines.append("-" * first_col_width + "-+-" + "-+-".join("-" * col_widths[x] for x in range(min_x, max_x + 1)))
+    for y in range(min_y, max_y + 1):
+        row = [f"{y}".ljust(first_col_width)] + [cell(x, y).ljust(col_widths[x]) for x in range(min_x, max_x + 1)]
+        lines.append(" | ".join(row))
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -227,105 +240,71 @@ def game_rules(topic: str = "basic") -> str:
 
 
 @mcp.tool()
+def continue_game() -> str:
+    """Leave the title screen and continue the saved game, which opens the world map. Use this once after the game starts."""
+    try:
+        result = skip_splash()
+        if result.startswith("error"):
+            return result
+        if read_status("menu") != "main":
+            return "error: not on the title menu.\n\n" + menu_text()
+        old_loads = read_status("loads")
+        result = run_lua(['eval_select_button("continue")'], activate=True)
+        if result.startswith("error"):
+            return result
+        press_game_key("space")
+        if not wait_for_load(old_loads):
+            return "error: the map did not load in time."
+        return "Continued the game.\n\n" + game_state_text()
+    except Exception as e:
+        return f"Error continuing the game: {str(e)}"
+
+
+@mcp.tool()
 def enter_level(level: str) -> str:
-    """Enter a level."""
-    return _enter_level(level, "top")
+    """Enter an open level on the current map, by its number (e.g. '1'), its name or its file name as listed by get_game_state."""
+    try:
+        old_loads = read_status("loads")
+        result = run_lua([f"eval_enter_level({lua_string(level.strip())})"])
+        if result.startswith("error"):
+            return result
+        if not wait_for_load(old_loads):
+            return "error: the level did not load in time."
+        return f"Entered level {level}.\n\n" + game_state_text()
+    except Exception as e:
+        return f"Error entering level: {str(e)}"
 
 
 @mcp.tool()
 def get_game_state() -> str:
-    """Prints the game state as a matrix, with each cell showing the game entity's name, separated by z-layer if multiple."""
+    """Shows where you are, whether the level is won, the open levels when on a map, and the board as a matrix.
+    Each cell shows the entity names in it, stacked by z-layer as z1<z2."""
+    # Have the game write a fresh dump first: maps update cleared/unlocked levels after they load
+    result = run_lua(['eval_result("ok")'])
+    if result.startswith("error"):
+        return result
+    return game_state_text()
+
+
+def game_state_text():
     try:
-        units, room_size = read_world_state()
-        # Filter out unwanted units
-        # units = [u for u in units if u['UNITNAME'] not in ['line', 'cursor']]
-        # Convert positions to int for sorting
-        for u in units:
-            u["XPOS"] = int(u["XPOS"])
-            u["YPOS"] = int(u["YPOS"])
-            u["ZLAYER"] = int(u["ZLAYER"])
-
-        # Use room size for bounding box if available, otherwise compute from units
-        if room_size is not None:
-            min_x, min_y = 1, 1  # Trim one space from each edge
-            max_x, max_y = room_size[0] - 2, room_size[1] - 2
+        if read_status("menu") not in ("ingame", "editor"):
+            return "Not in a level or the level editor.\n\n" + menu_text()
+        units, room_size, levels = read_world_state()
+        name = read_status("level_name") or "unknown"
+        lines = [f"Location: {name} ({read_status('level') or '?'})"]
+        if read_status("menu") == "editor":
+            # An unsaved level has no name yet
+            lines = [f"Level editor: {read_status('level') or '?'} (place with editor_place, then editor_save / editor_test)"]
+        elif name == "map" or levels:
+            lines.append("Open levels on this map (use enter_level):")
+            for lv in levels:
+                label = f"{lv['number']} " if lv["number"] else ""
+                status = "cleared" if lv["cleared"] else "not cleared"
+                lines.append(f"- {label}'{lv['name']}' file={lv['file']} at x={lv['x']} y={lv['y']}, {status}")
         else:
-            if not units:
-                return "No units found and no room size available."
-            # Compute bounding box from units (fallback)
-            min_x = min(u["XPOS"] for u in units)
-            max_x = max(u["XPOS"] for u in units)
-            min_y = min(u["YPOS"] for u in units)
-            max_y = max(u["YPOS"] for u in units)
-            # Trim one space from each edge
-            min_x += 1
-            max_x -= 1
-            min_y += 1
-            max_y -= 1
-
-        # Build a map: (x, y) -> list of (z, name)
-        pos_map = {}
-        for u in units:
-            key = (u["XPOS"], u["YPOS"])
-            if key not in pos_map:
-                pos_map[key] = []
-            pos_map[key].append((u["ZLAYER"], u["UNITNAME"]))
-        # Sort the z-layers for each cell
-        for v in pos_map.values():
-            v.sort()
-
-        # Compute width for first column (y-coordinates)
-        first_col_width = max(
-            len("y/x"), max(len(str(y)) for y in range(min_y, max_y + 1)), 3
-        )
-
-        # Compute max width for each column (x)
-        col_widths = {}
-        for x in range(min_x, max_x + 1):
-            maxlen = 0
-            for y in range(min_y, max_y + 1):
-                cell = pos_map.get((x, y), [])
-                if len(cell) > 1:
-                    # Format stacked objects as z1<z2<z99
-                    cell_content = "<".join([f"{name}" for z, name in cell])
-                elif len(cell) == 1:
-                    cell_content = cell[0][1]  # Just the name
-                else:
-                    cell_content = ""
-                
-                if len(cell_content) > maxlen:
-                    maxlen = len(cell_content)
-            col_widths[x] = max(maxlen, 5)  # At least 5 chars wide
-
-        # Build the matrix rows
-        lines = []
-        # Header row
-        header = ["y/x".ljust(first_col_width)] + [
-            f"{x}".center(col_widths[x]) for x in range(min_x, max_x + 1)
-        ]
-        lines.append(" | ".join(header))
-        lines.append(
-            "-" * first_col_width
-            + "-+-"
-            + "-+-".join(["-" * col_widths[x] for x in range(min_x, max_x + 1)])
-        )
-        
-        # Print each row
-        for y in range(min_y, max_y + 1):
-            row = [f"{y}".ljust(first_col_width)]
-            for x in range(min_x, max_x + 1):
-                cell = pos_map.get((x, y), [])
-                if len(cell) > 1:
-                    # Format stacked objects as z1<z2<z99
-                    cell_content = "<".join([f"{name}" for z, name in cell])
-                elif len(cell) == 1:
-                    cell_content = cell[0][1]  # Just the name
-                else:
-                    cell_content = ""
-                row.append(cell_content.ljust(col_widths[x]))
-            lines.append(" | ".join(row))
-            
-        return "\n".join(lines)
+            lines.append(f"Level won: {'yes' if read_status('level_won') == 'true' else 'no'}")
+        return "\n".join(lines) + "\n\n" + render_grid(units, room_size)
     except Exception as e:
         return f"Error: {str(e)}"
 
@@ -333,124 +312,203 @@ def get_game_state() -> str:
 @mcp.tool()
 def execute_commands(commands: str) -> str:
     """Execute a sequence of commands.
-    Commands should be a comma-separated list of command names (e.g. 'right,up,down')."""
+    Commands should be a comma-separated list of command names (e.g. 'right,up,down').
+    'idle' waits one turn and 'undo' undoes one turn."""
     try:
-        # Split and validate commands
         command_list = [cmd.strip() for cmd in commands.split(",")]
-        valid_commands = []
-
         for cmd in command_list:
-            if cmd in COMMAND_LIST:
-                valid_commands.append(cmd)
-            else:
+            if cmd not in COMMAND_LIST:
                 return f"Invalid command: {cmd}. Valid commands are: {', '.join(COMMAND_LIST)}"
+        if require_playing():
+            return require_playing()
 
-        if not valid_commands:
-            return "No valid commands provided"
+        result = run_lua(["undo()" if cmd == "undo" else f'command("{cmd}",1)' for cmd in command_list])
+        if result.startswith("error"):
+            return result
 
-        # Write commands to file
-        command_file = get_next_command_file()
-        with open(command_file, "w", encoding="utf-8") as f:
-            f.write("\n".join([f'command("{cmd}",1)' for cmd in valid_commands]) + "\n")
-
-        # Check if level was won by reading the level_won status
-        level_won_status = "unknown"
-
-        config = configparser.ConfigParser()
-        config.read(STATE_PATH, encoding="utf-8")
-        level_won_status = config["status"]["level_won"]
-
-        # Add level won status to the response
-        if level_won_status == "true":
-            return "Level won! You can now enter another level to earn more points."
-        else:
-            return "Commands executed successfully. You have not yet won the level, please continue."
-
+        if read_status("level_won") == "true":
+            return "Level won! You can now enter another level to earn more points.\n\n" + game_state_text()
+        return "Commands executed successfully. You have not yet won the level, please continue.\n\n" + game_state_text()
     except Exception as e:
         return f"Error executing commands: {str(e)}"
 
 
 @mcp.tool()
 def undo_multiple(n: int) -> str:
-    """Undo the last n moves by creating a control file with n undo() commands."""
-    try:
-        print(f"Undoing {n} moves")
-        if n <= 0:
-            return "Number of undos must be positive"
-
-        # Create control file with n undo commands
-        command_file = get_next_command_file()
-        with open(command_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(["undo()" for _ in range(n)]) + "\n")
-
-        print(f"Created control file with {n} undo commands")
-        return execute_control_file_and_wait(command_file)
-    except Exception as e:
-        return f"Error undoing moves: {str(e)}"
+    """Undo the last n moves."""
+    if n <= 0:
+        return "Number of undos must be positive"
+    if require_playing():
+        return require_playing()
+    result = run_lua(["undo()"] * n)
+    if result.startswith("error"):
+        return result
+    return game_state_text()
 
 
 @mcp.tool()
 def restart_level() -> str:
     """Restarts the current level."""
-    try:
-        click_to_focus_game()
-        pyautogui.press("r")
-        return "Restarted the current level"
-    except Exception as e:
-        return f"Error restarting level: {str(e)}"
+    if require_playing():
+        return require_playing()
+    result = run_lua(['command("restart_instant",1)'])
+    if result.startswith("error"):
+        return result
+    return "Restarted the current level.\n\n" + game_state_text()
 
 
 @mcp.tool()
 def leave_level() -> str:
-    """Exits the current level."""
-    global current_level_moves
+    """Exits the current level and returns to its map."""
     try:
-        click_to_focus_game()
-
-        # Get initial world state
-        initial_state = get_game_state()
-
-        max_attempts = 5
-        for attempt in range(max_attempts):
-            print(f"Exit attempt {attempt + 1}/{max_attempts}")
-
-            # Try the exit sequence
-            pyautogui.press("escape")
-            time.sleep(0.1)
-            pyautogui.press("down")
-            time.sleep(0.1)
-            pyautogui.press("enter")
-
-            # Wait for the level to potentially exit
-            time.sleep(1)
-
-            # Check if the world state has changed
-            current_state = get_game_state()
-
-            if current_state != initial_state:
-                print("World state changed - level exit successful")
-                break
-            else:
-                print("World state unchanged - level exit failed, retrying...")
-                if attempt < max_attempts - 1:
-                    time.sleep(0.5)  # Wait a bit before retry
-
-        # Reverse the movement sequence to return to initial position
-        if current_level_moves:
-            reverse_commands = reverse_movement_commands(current_level_moves)
-            print(
-                f"Reversing movement sequence: {current_level_moves} -> {reverse_commands}"
-            )
-            write_command_sequence(reverse_commands)
-            # Clear the stored movement sequence
-            current_level_moves = []
-            return f"Left level and returned to initial position by reversing {len(reverse_commands)} moves."
-        else:
-            return "Left level (no movement sequence to reverse)."
+        old_loads = read_status("loads")
+        result = run_lua(["eval_leave_level()"])
+        if result.startswith("error"):
+            return result
+        if not wait_for_load(old_loads):
+            return "error: the map did not load in time."
+        return "Left the level.\n\n" + game_state_text()
     except Exception as e:
         return f"Error leaving level: {str(e)}"
 
 
+def skip_splash(max_wait_time=15):
+    """Refresh the menu status; on the splash screen (no menu), press Space until the title menu shows."""
+    deadline = time.time() + max_wait_time
+    while True:
+        result = run_lua(['eval_result("ok")'], activate=True)
+        if result.startswith("error") or read_status("menu") != "":
+            return result
+        if time.time() > deadline:
+            return "error: still on the splash screen."
+        press_game_key("space")  # ignored until the splash screen accepts input
+        time.sleep(2)
+
+
+def require_playing():
+    if read_status("menu") != "ingame":
+        return "error: not playing a level.\n\n" + menu_text()
+    return None
+
+
+def menu_text():
+    buttons = read_status("buttons")
+    return (
+        f"Menu: {read_status('menu') or '?'}\n"
+        f"Buttons: {buttons.replace(',', ', ') if buttons else '(none: not a keyboard menu)'}\n"
+        f"World: {read_status('world') or '(none)'}"
+    )
+
+
+@mcp.tool()
+def get_menu() -> str:
+    """Shows the current menu and the names of its buttons (for press_menu_button).
+    'main' is the title menu, 'ingame' is gameplay, 'editor' is the level editor view."""
+    result = skip_splash()
+    if result.startswith("error"):
+        return result
+    return menu_text()
+
+
+@mcp.tool()
+def press_menu_button(button: str) -> str:
+    """Press a button of the current menu by name, as listed by get_menu (e.g. 'editor' on the title menu)."""
+    try:
+        result = run_lua([f"eval_select_button({lua_string(button.strip())})"], activate=True)
+        if result.startswith("error"):
+            return result
+        press_game_key("space")
+        time.sleep(2)  # menu transitions
+        run_lua(['eval_result("ok")'], activate=True)
+        return f"Pressed {button}.\n\n" + menu_text()
+    except Exception as e:
+        return f"Error pressing menu button: {str(e)}"
+
+
+@mcp.tool()
+def open_pause_menu() -> str:
+    """Open the pause menu while playing (also while play-testing in the editor). Its 'return' button leaves an editor test."""
+    try:
+        if read_status("menu") != "ingame":
+            return "error: not playing a level.\n\n" + menu_text()
+        press_game_key("escape")
+        time.sleep(1)
+        return get_menu()
+    except Exception as e:
+        return f"Error opening the pause menu: {str(e)}"
+
+
+@mcp.tool()
+def type_text(text: str) -> str:
+    """Type text into an open text dialog (menu 'name', e.g. a new level's name) and confirm it."""
+    try:
+        if read_status("menu") != "name":
+            return "error: no text dialog is open."
+        type_game_text(text)
+        time.sleep(2)
+        run_lua(['eval_result("ok")'], activate=True)
+        return f"Typed {text!r}.\n\n" + menu_text()
+    except Exception as e:
+        return f"Error typing text: {str(e)}"
+
+
+@mcp.tool()
+def editor_place(object_name: str, x: int, y: int, direction: str = "right") -> str:
+    """Level editor: place an object at x,y. Objects are named like 'baba' or 'flag'; words are 'text_baba', 'text_is', 'text_you', 'text_win'.
+    direction: right, up, left or down."""
+    if direction not in DIRECTIONS:
+        return f"error: direction must be one of {', '.join(DIRECTIONS)}"
+    result = run_lua([f"eval_place({lua_string(object_name.strip())}, {int(x)}, {int(y)}, {DIRECTIONS[direction]})"], activate=True)
+    if result.startswith("error"):
+        return result
+    return result + "\n\n" + game_state_text()
+
+
+@mcp.tool()
+def editor_erase(x: int, y: int) -> str:
+    """Level editor: remove every object at x,y."""
+    result = run_lua([f"eval_erase({int(x)}, {int(y)})"], activate=True)
+    if result.startswith("error"):
+        return result
+    return result + "\n\n" + game_state_text()
+
+
+def editor_quick_menu_button(button):
+    result = run_lua(["eval_open_editor_quick_menu()"], activate=True)
+    if result.startswith("error"):
+        return result
+    return run_lua([f"eval_select_button({lua_string(button)})"], activate=True)
+
+
+@mcp.tool()
+def editor_save() -> str:
+    """Level editor: save the level being edited."""
+    try:
+        result = editor_quick_menu_button("save")
+        if result.startswith("error"):
+            return result
+        press_game_key("space")
+        time.sleep(1)
+        return "Saved the level.\n\n" + get_menu()
+    except Exception as e:
+        return f"Error saving: {str(e)}"
+
+
+@mcp.tool()
+def editor_test() -> str:
+    """Level editor: play-test the level as it is now. Play it with execute_commands; to stop, open_pause_menu then press_menu_button('return')."""
+    try:
+        old_loads = read_status("loads")
+        result = editor_quick_menu_button("test")
+        if result.startswith("error"):
+            return result
+        press_game_key("space")
+        if not wait_for_load(old_loads):
+            return "error: the test did not start in time.\n\n" + get_menu()
+        return "Testing the level.\n\n" + game_state_text()
+    except Exception as e:
+        return f"Error starting the test: {str(e)}"
+
+
 if __name__ == "__main__":
-    click_to_focus_game()
     mcp.run()
