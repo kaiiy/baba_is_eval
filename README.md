@@ -43,10 +43,14 @@ The server provides these tools for interacting with the game:
 
 Menus and the level editor:
 
-- **`get_menu()`** - Get the current menu and its button names (skips the splash screen if needed)
-- **`press_menu_button(button: str)`** - Press a button of the current menu by name (e.g. `editor`, `editor_start_level`, `newlevel`)
+- **`get_menu()`** - Get the current menu, its keyboard buttons, mouse-only buttons, disabled buttons and button labels (skips the splash screen if needed)
+- **`press_menu_button(button: str)`** - Press a keyboard button of the current menu by name (e.g. `editor`, `editor_start_level`, `newlevel`)
+- **`click_button(button: str, right_click: bool)`** - Click a mouse-only button, e.g. an object of the palette, `add`/`remove`, a tool (`tool_fillrectangle`, ...), a sprite or `y+`
+- **`press_key(key: str)`** - Press a key or shortcut, e.g. `tab` (object palette), `f1` (level settings), `escape`, `ctrl+z`, `ctrl+s`
 - **`type_text(text: str)`** - Type into an open text dialog, such as a new level's name
-- **`editor_place(object_name: str, x: int, y: int, direction: str)`** - Place an object (`baba`, `flag`, ...) or word (`text_baba`, `text_is`, ...)
+- **`pick_colour(x: int, y: int)`** - Pick a colour in an open colour picker
+- **`editor_place(object_name: str, x: int, y: int, direction: str, layer: int)`** - Place an object of the level's palette (`baba`, `text_is`, ...) or, on a map, `level`, `path` or `specialobject`; placing one of those onto the same kind opens its setup menu
+- **`editor_click(x: int, y: int, to_x: int, to_y: int, right_click: bool)`** - Click or drag on level cells with the selected tool and object (lines, rectangles, fill, selection)
 - **`editor_erase(x: int, y: int)`** - Remove the objects at a position
 - **`editor_save()`** - Save the level being edited
 - **`editor_test()`** - Play-test the level; play it with `execute_commands`
@@ -67,9 +71,11 @@ y/x |  1  |  2  |  3  |  4  |  5
 5   |     |     |     |     |     
 ```
 
-Menu buttons and text dialogs are handled by the game engine, not Lua, so those tools move the menu cursor from Lua and then send a key press. On macOS keys are posted to the game process only (after bringing it to the front, since the game reads keys and runs menus only while active), so other apps never receive them. On other platforms pyautogui is used and the game window must have focus.
+Level packs (`editor_start_world`) need "Enable extended features" in the editor settings, as in the game itself. Uploading levels is reachable but untested, since it publishes online.
 
-Small status values (menu, last command result, level won) are written to a `[baba_is_eval]` section of the game's settings file, the only game storage that is also writable on menus; the board goes to the current level pack's `world_data.txt`. Outside macOS, set `BABA_SETTINGS_PATH` to the game's `SettingsC.txt`.
+Menu buttons and text dialogs are handled by the game engine, not Lua, so those tools move the menu cursor from Lua and then send a key press. The game ignores mouse events sent to its process, so `click_button`, `pick_colour` and `editor_click` (macOS only) move the real mouse pointer over the game window for a moment and put it back. On macOS keys are posted to the game process only (after bringing it to the front, since the game reads keys and runs menus only while active), so other apps never receive them. On other platforms pyautogui is used and the game window must have focus.
+
+The board and status values (menu, last command result, level won) are written to a `[baba_is_eval]` section of the game's settings file, the only game storage that is also writable on menus. Outside macOS, set `BABA_SETTINGS_PATH` to the game's `SettingsC.txt`.
 
 ## Roadmap 🛣️
 

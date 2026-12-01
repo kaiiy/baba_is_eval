@@ -8,8 +8,7 @@ import json
 
 # abspath keeps the path a symlinked checkout was opened through, so ".." still means the game's Data folder
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-WORLDS_DIR = os.path.normpath(os.path.join(BASE_DIR, "..", "Worlds"))
-# io.lua writes small status values to the game's settings file, the only storage that also works on menus.
+# io.lua writes the board and status values to the game's settings file, the only storage that also works on menus.
 # ponytail: only the macOS location is known; set BABA_SETTINGS_PATH elsewhere
 SETTINGS_PATH = os.environ.get(
     "BABA_SETTINGS_PATH", os.path.expanduser("~/Library/Application Support/Baba_Is_You/SettingsC.txt")
@@ -21,7 +20,17 @@ HELP_RULES_PATH = os.path.join(BASE_DIR, "help_rules.json")
 COMMAND_LIST = ["right", "up", "left", "down", "idle", "undo"]
 
 # macOS virtual key codes for keys sent to menus and dialogs
-MAC_KEY_CODES = {"space": 49, "return": 36, "escape": 53}
+MAC_KEY_CODES = {
+    "space": 49, "return": 36, "escape": 53, "tab": 48, "backspace": 51, "delete": 117,
+    "left": 123, "right": 124, "down": 125, "up": 126,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118,
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12,
+    "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23,
+    "9": 25, "7": 26, "8": 28, "0": 29, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40,
+    "n": 45, "m": 46,
+}
+# Modifier name -> (key code, Quartz event flag)
+MAC_MODIFIERS = {"ctrl": (59, 0x40000), "shift": (56, 0x20000), "alt": (58, 0x80000), "cmd": (55, 0x100000)}
 
 DIRECTIONS = {"right": 0, "up": 1, "left": 2, "down": 3}
 
@@ -39,12 +48,6 @@ def read_ini(path):
 
 def read_status(key, default=""):
     return read_ini(SETTINGS_PATH).get("baba_is_eval", key, fallback=default)
-
-
-def read_config():
-    """The board dump lives in the current world's (level pack's) data file."""
-    world = read_status("world") or "baba"
-    return read_ini(os.path.join(WORLDS_DIR, world, "world_data.txt"))
 
 
 def lua_string(value):
@@ -112,42 +115,107 @@ def activate_game():
     return pid
 
 
-def post_game_key(pid, keycode, char=None):
+def post_game_key(pid, keycode, char=None, modifiers=(), hold=0.08):
     import Quartz  # installed with pyautogui on macOS
 
-    for down in (True, False):
-        event = Quartz.CGEventCreateKeyboardEvent(None, keycode, down)
-        if char is not None:
+    def post(code, down, flags):
+        event = Quartz.CGEventCreateKeyboardEvent(None, code, down)
+        Quartz.CGEventSetFlags(event, flags)
+        if char is not None and code == keycode:
             Quartz.CGEventKeyboardSetUnicodeString(event, len(char.encode("utf-16-le")) // 2, char)
         Quartz.CGEventPostToPid(pid, event)
-        time.sleep(0.08)  # hold long enough for the game to see the key on a frame
+        time.sleep(hold)  # hold long enough for the game to see the key on a frame
+
+    flags = 0
+    for name in modifiers:
+        flags |= MAC_MODIFIERS[name][1]
+        post(MAC_MODIFIERS[name][0], True, flags)
+    post(keycode, True, flags)
+    post(keycode, False, flags)
+    for name in reversed(modifiers):
+        flags &= ~MAC_MODIFIERS[name][1]
+        post(MAC_MODIFIERS[name][0], False, flags)
     time.sleep(0.05)
 
 
 def press_game_key(key):
-    """Send a key press to the game only, never to whatever app happens to be in front."""
+    """Send a key press such as "space", "tab" or "ctrl+z" to the game only, never to whatever app is in front."""
+    *modifiers, name = key.lower().split("+")
+    if name not in MAC_KEY_CODES or any(m not in MAC_MODIFIERS for m in modifiers):
+        raise ValueError(f"unknown key '{key}'; keys: {', '.join(MAC_KEY_CODES)}; modifiers: {', '.join(MAC_MODIFIERS)}")
     pid = activate_game()
     if sys.platform == "darwin":
-        post_game_key(pid, MAC_KEY_CODES[key])
+        post_game_key(pid, MAC_KEY_CODES[name], modifiers=modifiers)
     else:
         # ponytail: other platforms still rely on the game window having focus
         import pyautogui
 
-        pyautogui.press(key)
+        pyautogui.hotkey(*modifiers, name)
 
 
 def type_game_text(text):
-    """Type text into the game's text input dialog, then confirm it with Return."""
+    """Replace the text of the game's text input dialog (it starts with the current name), then confirm with Return."""
     pid = activate_game()
     if sys.platform == "darwin":
+        # ponytail: names are short, so 40 backspaces clear any prefilled text
+        for _ in range(40):
+            post_game_key(pid, MAC_KEY_CODES["backspace"], hold=0.03)
         for char in text:
             post_game_key(pid, 0, char)
+        time.sleep(0.5)  # a Return right after the last letter is sometimes dropped
         post_game_key(pid, MAC_KEY_CODES["return"])
     else:
         import pyautogui
 
+        pyautogui.press("backspace", presses=40)
         pyautogui.write(text)
         pyautogui.press("enter")
+
+
+def click_game(x, y, screen_w, screen_h, x2=None, y2=None, right=False):
+    """Click at game screen pixel x,y, or drag from there to x2,y2. The game ignores mouse events posted to its
+    process, so this moves the real pointer over the (frontmost) game window, clicks and puts the pointer back."""
+    if sys.platform != "darwin":
+        raise RuntimeError("mouse clicks are only supported on macOS")
+    import Quartz
+
+    pid = activate_game()
+    windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+    bounds = next((w["kCGWindowBounds"] for w in windows
+                   if w["kCGWindowOwnerPID"] == pid and w["kCGWindowLayer"] == 0 and w["kCGWindowBounds"]["Width"] > 0), None)
+    if bounds is None:
+        raise RuntimeError("game window not found on screen")
+    # The game scales its screen to the window width; the rest of the height is the title bar
+    scale = bounds["Width"] / screen_w
+    top = bounds["Y"] + bounds["Height"] - screen_h * scale
+    point = (bounds["X"] + x * scale, top + y * scale)
+    end = point if x2 is None else (bounds["X"] + x2 * scale, top + y2 * scale)
+
+    if right:
+        down, drag, up = Quartz.kCGEventRightMouseDown, Quartz.kCGEventRightMouseDragged, Quartz.kCGEventRightMouseUp
+        button = Quartz.kCGMouseButtonRight
+    else:
+        down, drag, up = Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseDragged, Quartz.kCGEventLeftMouseUp
+        button = Quartz.kCGMouseButtonLeft
+    old = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+    events = [(Quartz.kCGEventMouseMoved, point), (down, point)]
+    if end != point:
+        events += [(drag, (point[0] + (end[0] - point[0]) * i / 4, point[1] + (end[1] - point[1]) * i / 4)) for i in (1, 2, 3, 4)]
+    events += [(up, end), (Quartz.kCGEventMouseMoved, old)]
+    for kind, location in events:
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, kind, location, button))
+        time.sleep(0.15)
+
+
+def click_position(lua_call, right=False):
+    """Ask io.lua for a screen position ("x,y,screen_w,screen_h") and click there."""
+    result = run_lua([lua_call], activate=True)
+    if result.startswith("error"):
+        return result
+    click_game(*(float(v) for v in result.split(",")), right=right)
+    time.sleep(1)
+    run_lua(['eval_result("ok")'], activate=True)
+    return None
 
 
 # Create an MCP server
@@ -155,10 +223,8 @@ mcp = FastMCP("Baba is Eval")
 
 
 def read_world_state():
-    config = read_config()
-
     # Each unit is separated by '€', each field by '|'
-    units = [unit.split("|") for unit in config["state"]["state"].split("€") if unit]
+    units = [unit.split("|") for unit in read_status("state").split("€") if unit]
     parsed_units = [
         {"UNITNAME": unit[1], "XPOS": int(unit[3]), "YPOS": int(unit[4]), "ZLAYER": int(unit[7])}
         for unit in units
@@ -167,13 +233,13 @@ def read_world_state():
 
     room_size = None
     try:
-        width, height = config["state"]["room_size"].split("|")
+        width, height = read_status("room_size").split("|")
         room_size = (int(width), int(height))
-    except (KeyError, ValueError):
+    except ValueError:
         pass
 
     levels = []
-    for entry in config.get("state", "levels", fallback="").split("€"):
+    for entry in read_status("levels").split("€"):
         parts = entry.split("|")
         if len(parts) == 7:
             file, name, lnum, ltype, completed, x, y = parts
@@ -295,7 +361,8 @@ def game_state_text():
         lines = [f"Location: {name} ({read_status('level') or '?'})"]
         if read_status("menu") == "editor":
             # An unsaved level has no name yet
-            lines = [f"Level editor: {read_status('level') or '?'} (place with editor_place, then editor_save / editor_test)"]
+            lines = [f"Level editor: {read_status('level') or '?'} (place with editor_place, then editor_save / editor_test)",
+                     f"Palette: {read_status('palette').replace(',', ', ')}"]
         elif name == "map" or levels:
             lines.append("Open levels on this map (use enter_level):")
             for lv in levels:
@@ -393,10 +460,16 @@ def require_playing():
 
 def menu_text():
     buttons = read_status("buttons")
+    keyboard = set(buttons.split("|"))
+    clickable = [b for b in read_status("clickable").split("|") if b and b not in keyboard]
     return (
         f"Menu: {read_status('menu') or '?'}\n"
-        f"Buttons: {buttons.replace(',', ', ') if buttons else '(none: not a keyboard menu)'}\n"
-        f"World: {read_status('world') or '(none)'}"
+        f"Buttons: {buttons.replace('|', ', ') if buttons else '(none: not a keyboard menu)'}\n"
+        + (f"Mouse-only buttons (click_button): {', '.join(clickable)}\n" if clickable else "")
+        + (f"Disabled: {read_status('disabled').replace('|', ', ')}\n" if read_status("disabled") else "")
+        + (f"Button labels: {read_status('labels').replace('|', ', ')}\n" if read_status("labels") else "")
+        + (f"Palette: {read_status('palette').replace(',', ', ')}\n" if read_status("menu") in ("currobjlist", "objlist") else "")
+        + f"World: {read_status('world') or '(none)'}"
     )
 
 
@@ -439,6 +512,42 @@ def open_pause_menu() -> str:
 
 
 @mcp.tool()
+def press_key(key: str) -> str:
+    """Press a key in the game, for shortcuts that have no menu button, e.g. in the level editor: 'tab' (object palette),
+    'escape' (level menu), 'f1' (level settings), 'r' (add object), 'ctrl+z' (undo), 'backspace' (back to the level list).
+    Modifiers: ctrl, shift, alt, cmd. Use execute_commands to move while playing."""
+    try:
+        press_game_key(key)
+        time.sleep(1)
+        run_lua(['eval_result("ok")'], activate=True)
+        return f"Pressed {key}.\n\n" + menu_text()
+    except Exception as e:
+        return f"Error pressing key: {str(e)}"
+
+
+@mcp.tool()
+def click_button(button: str, right_click: bool = False) -> str:
+    """Click a mouse-only button listed by get_menu, e.g. 'add', 'remove' or 'editobject' in the object palette, or an
+    object of the palette by its name ('baba'). In the palette a right click on an object edits it; to remove one, click
+    'remove' and then the object. Moves the real mouse pointer briefly."""
+    try:
+        error = click_position(f"eval_button_pos({lua_string(button.strip())})", right_click)
+        return error or f"Clicked {button}.\n\n" + menu_text()
+    except Exception as e:
+        return f"Error clicking: {str(e)}"
+
+
+@mcp.tool()
+def pick_colour(x: int, y: int) -> str:
+    """Pick a colour in an open colour picker (e.g. after 'colour' in the object editor): x 0-6, y 0-4 in the palette grid."""
+    try:
+        error = click_position(f"eval_colour_pos({int(x)}, {int(y)})")
+        return error or f"Picked colour {x},{y}.\n\n" + menu_text()
+    except Exception as e:
+        return f"Error picking colour: {str(e)}"
+
+
+@mcp.tool()
 def type_text(text: str) -> str:
     """Type text into an open text dialog (menu 'name', e.g. a new level's name) and confirm it."""
     try:
@@ -453,12 +562,16 @@ def type_text(text: str) -> str:
 
 
 @mcp.tool()
-def editor_place(object_name: str, x: int, y: int, direction: str = "right") -> str:
+def editor_place(object_name: str, x: int, y: int, direction: str = "right", layer: int = 1) -> str:
     """Level editor: place an object at x,y. Objects are named like 'baba' or 'flag'; words are 'text_baba', 'text_is', 'text_you', 'text_win'.
-    direction: right, up, left or down."""
+    Only objects in the level's palette can be placed; add more with press_key('tab'), press_key('f4') and type_text('rock keke').
+    On a level pack map, 'level', 'path' and 'specialobject' place a level icon, path or special object and open its setup menu.
+    direction: right, up, left or down. layer: 1, 2 or 3."""
     if direction not in DIRECTIONS:
         return f"error: direction must be one of {', '.join(DIRECTIONS)}"
-    result = run_lua([f"eval_place({lua_string(object_name.strip())}, {int(x)}, {int(y)}, {DIRECTIONS[direction]})"], activate=True)
+    if layer not in (1, 2, 3):
+        return "error: layer must be 1, 2 or 3"
+    result = run_lua([f"eval_place({lua_string(object_name.strip())}, {int(x)}, {int(y)}, {DIRECTIONS[direction]}, {layer - 1})"], activate=True)
     if result.startswith("error"):
         return result
     return result + "\n\n" + game_state_text()
@@ -471,6 +584,21 @@ def editor_erase(x: int, y: int) -> str:
     if result.startswith("error"):
         return result
     return result + "\n\n" + game_state_text()
+
+
+@mcp.tool()
+def editor_click(x: int, y: int, to_x: int = 0, to_y: int = 0, right_click: bool = False) -> str:
+    """Level editor: click cell x,y with the mouse, or drag to to_x,to_y, using the tool selected with click_button
+    (tool_normal, tool_line, tool_rectangle, tool_fillrectangle, tool_select, tool_fill, tool_erase) and the object
+    selected in the palette. A right click copies the object there as the selected one (an empty cell selects
+    nothing, which erases when placed); with tool_select a right click removes the selection.
+    Moves the real mouse pointer briefly."""
+    try:
+        cells = f"{int(x)}, {int(y)}" + (f", {int(to_x)}, {int(to_y)}" if to_x or to_y else "")
+        error = click_position(f"eval_cell_pos({cells})", right_click)
+        return error or "Clicked.\n\n" + (game_state_text() if read_status("menu") == "editor" else menu_text())
+    except Exception as e:
+        return f"Error clicking: {str(e)}"
 
 
 def editor_quick_menu_button(button):

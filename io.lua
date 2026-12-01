@@ -1,6 +1,6 @@
 -- Baba Is Eval: exposes the game to game_mcp.py through files.
--- Output: the board goes to Data/Worlds/<world>/world_data.txt ([state]); small status values go to the
--- [baba_is_eval] section of the settings file, the only MF_store target that also exists on menus.
+-- Output: the board and status values go to the [baba_is_eval] section of the settings file. It is the only
+-- MF_store target that exists on menus too, and the "world" target is not always the world's world_data.txt.
 -- Input: Data/baba_is_eval/commands/<n>.lua, run in order, one per check interval.
 
 local COMMANDS_DIR = "Data/baba_is_eval/commands/"
@@ -25,10 +25,79 @@ local function read_status(key)
     return MF_read("settings", "baba_is_eval", key)
 end
 
+-- Some buttons only react to the mouse (the object palette, the editor view, colour pickers), so game_mcp.py clicks them.
+-- Name of a button func as shown to game_mcp.py: palette buttons are "<id>,<object name>,<index>" and object list
+-- buttons are object list indexes; both are shown by object name.
+local function button_name(func)
+    if editor.strings[MENU] == "objlist" and tonumber(func) and editor_objlist[tonumber(func)] then
+        return editor_objlist[tonumber(func)].name
+    end
+    return string.match(func, "^[^,]*,([^,]+),") or func
+end
+
+-- Visible buttons of the current menu: name -> button unit. Buttons come from the menu's button group and from its
+-- keyboard layout (some menus, like the sprite list, put buttons in another group); MF_getbutton skips edge graphics.
+local function live_buttons()
+    local thismenu = menufuncs[editor.strings[MENU]] or {}
+    local funcs = {}
+    if thismenu.button ~= nil then
+        for _, id in ipairs(MF_getbuttongroup(thismenu.button)) do
+            table.insert(funcs, mmf.newObject(id).strings[BUTTONFUNC])
+        end
+    end
+    local structure = thismenu.structure and (thismenu.structure[generaldata.strings[BUILD]] or thismenu.structure[1])
+    for _, row in ipairs(structure or {}) do
+        for _, item in ipairs(row) do
+            table.insert(funcs, item[1])
+        end
+    end
+    local found = {}
+    for _, func in ipairs(funcs) do
+        if func ~= "" and found[button_name(func)] == nil then
+            for _, bid in ipairs(MF_getbutton(func)) do
+                local unit = mmf.newObject(bid)
+                if unit.visible then
+                    found[button_name(func)] = unit
+                    break
+                end
+            end
+        end
+    end
+    return found
+end
+
+-- Reports the screen position (game pixels) of a button, for a mouse click from game_mcp.py.
+function eval_button_pos(name)
+    local unit = live_buttons()[name]
+    if unit == nil then
+        eval_result("error: no clickable button '" .. name .. "' in menu '" .. editor.strings[MENU] .. "'")
+        return
+    end
+    eval_result(unit.x .. "," .. unit.y .. "," .. screenw .. "," .. screenh)
+end
+
+-- Reports the screen position of a cell of the open colour picker (7 x 5 palette colours).
+function eval_colour_pos(cx, cy)
+    local pickers = MF_getlist_special("Editor_colourselector")
+    if #pickers == 0 then
+        eval_result("error: no colour picker is open")
+        return
+    end
+    local unit = mmf.newObject(pickers[1])
+    -- The picker's position is its top-left corner and one palette colour is scaleX pixels wide
+    if cx < 0 or cy < 0 or cx >= unit.values[PALETTE_WIDTH] or cy >= unit.values[PALETTE_HEIGHT] then
+        eval_result("error: colour outside the palette (x 0-" .. (unit.values[PALETTE_WIDTH] - 1) .. ", y 0-" .. (unit.values[PALETTE_HEIGHT] - 1) .. ")")
+        return
+    end
+    local size = unit.scaleX
+    eval_result((unit.x + (cx + 0.5) * size) .. "," .. (unit.y + (cy + 0.5) * size) .. "," .. screenw .. "," .. screenh)
+end
+
 -- Rows of button names of the current menu (nil when the menu has no keyboard layout)
 local function menu_structure()
     local thismenu = menufuncs[editor.strings[MENU]]
-    if thismenu == nil or thismenu.structure == nil then
+    -- The object palette uses the confirm key for its object cursor, so its buttons only react to clicks
+    if thismenu == nil or thismenu.structure == nil or editor.strings[MENU] == "currobjlist" then
         return nil
     end
     return thismenu.structure[generaldata.strings[BUILD]] or thismenu.structure[1]
@@ -38,11 +107,39 @@ local function save_menu_status()
     local names = {}
     for _, row in ipairs(menu_structure() or {}) do
         for _, item in ipairs(row) do
-            table.insert(names, item[1])
+            -- "cursor" entries follow the mouse-style cursor and ignore the menu position, so they are clicked instead
+            if item[2] ~= "cursor" then
+                table.insert(names, item[1])
+            end
         end
     end
     store_status("menu", editor.strings[MENU])
-    store_status("buttons", table.concat(names, ","))
+    store_status("buttons", table.concat(names, "|")) -- names can contain commas
+    local clickable = {}
+    local labels = {}
+    local disabled = {}
+    for name, unit in pairs(live_buttons()) do
+        table.insert(clickable, name)
+        if unit.values[BUTTON_DISABLED] == 1 then
+            table.insert(disabled, name)
+        end
+        -- Shown text of buttons named by file or number (levels, themes, ...), so the client can tell them apart
+        local text = string.gsub(unit.strings[BUTTONTEXT], "[|=]", " ")
+        if string.find(name, "%d") and text ~= "" and text ~= name then
+            table.insert(labels, name .. "=" .. text)
+        end
+    end
+    table.sort(labels)
+    store_status("labels", table.concat(labels, "|"))
+    table.sort(disabled)
+    store_status("disabled", table.concat(disabled, "|"))
+    table.sort(clickable)
+    store_status("clickable", table.concat(clickable, "|"))
+    local palette = {}
+    for _, obj in ipairs(editor_currobjlist or {}) do
+        table.insert(palette, obj.name)
+    end
+    store_status("palette", table.concat(palette, ","))
     store_status("world", generaldata.strings[WORLD])
 end
 
@@ -58,7 +155,7 @@ function eval_select_button(name)
             end
         end
     end
-    eval_result("error: no button '" .. name .. "' in menu '" .. editor.strings[MENU] .. "'")
+    eval_result("error: no keyboard button '" .. name .. "' in menu '" .. editor.strings[MENU] .. "' (mouse-only buttons need click_button)")
 end
 
 -- Called from command files to report the outcome of a command back to game_mcp.py.
@@ -69,7 +166,7 @@ end
 -- Writes all live units, the room size, the current level and (on maps) the enterable levels.
 local function save_world_state()
     save_menu_status()
-    -- Menus have no units and no world to write to; the editor only has the global units table
+    -- Menus have no units; the editor only has the global units table
     local unitids = MF_getunits()
     if unitids == nil and editor.strings[MENU] == "editor" then
         unitids = {}
@@ -77,7 +174,7 @@ local function save_world_state()
             table.insert(unitids, unit.fixed)
         end
     end
-    if unitids == nil or generaldata.strings[WORLD] == "" then
+    if unitids == nil then
         return
     end
 
@@ -128,9 +225,9 @@ local function save_world_state()
         end
     end
 
-    MF_store("world", "state", "state", table.concat(state_data, "€"))
-    MF_store("world", "state", "room_size", roomsizex .. "|" .. roomsizey)
-    MF_store("world", "state", "levels", table.concat(levels, "€"))
+    store_status("state", table.concat(state_data, "€"))
+    store_status("room_size", roomsizex .. "|" .. roomsizey)
+    store_status("levels", table.concat(levels, "€"))
     store_status("level", generaldata.strings[CURRLEVEL])
     store_status("level_name", MF_read("level", "general", "name"))
 end
@@ -166,6 +263,22 @@ local function editor_check(x, y)
     return nil
 end
 
+-- Reports the screen positions of level cells x,y (and x2,y2 for a drag), for a mouse click with the selected tool
+function eval_cell_pos(x, y, x2, y2)
+    local err = editor_check(x, y) or editor_check(x2, y2)
+    if err then
+        eval_result(err)
+        return
+    end
+    local size = tilesize * spritedata.values[TILEMULT]
+    local pos = { Xoffset + (x + 0.5) * size, Yoffset + (y + 0.5) * size, screenw, screenh }
+    if x2 ~= nil then
+        table.insert(pos, Xoffset + (x2 + 0.5) * size)
+        table.insert(pos, Yoffset + (y2 + 0.5) * size)
+    end
+    eval_result(table.concat(pos, ","))
+end
+
 local function units_at(x, y)
     local found = {}
     for _, unitid in ipairs(unitmap[x + y * roomsizex] or {}) do
@@ -174,27 +287,49 @@ local function units_at(x, y)
     return found
 end
 
--- Places an object (e.g. "baba", "text_baba") at x,y facing dir (0 right, 1 up, 2 left, 3 down).
-function eval_place(name, x, y, dir)
+-- Like a mouse edit: mark the level unsaved and close the undo step, so ctrl+z undoes it
+local function editor_changed()
+    editor3.values[UNSAVED] = 1
+    updateundo_editor()
+end
+
+-- Places an object (e.g. "baba", "text_baba") at x,y facing dir (0 right, 1 up, 2 left, 3 down) on layer 0-2.
+function eval_place(name, x, y, dir, layer)
     local err = editor_check(x, y)
     if err then
         eval_result(err)
         return
     end
-    -- tileslist is keyed by ids like object000; placetile would place an "error" object for unknown keys
+    -- placetile takes the palette's object id (like object013); it would place an "error" object for unknown ids
+    -- Level icons, paths and special objects of maps are not in the palette; placing a level opens its setup menu,
+    -- and placing one onto the same kind reopens the setup of the existing one
     local key = nil
-    for k, v in pairs(tileslist) do
-        if v.name == name then
-            key = k
+    if name == "level" or name == "path" or name == "specialobject" then
+        key = name
+    end
+    for _, obj in ipairs(editor_currobjlist or {}) do
+        if obj.name == name then
+            key = obj.object
             break
         end
     end
     if key == nil then
-        eval_result("error: unknown object '" .. name .. "'")
+        eval_result("error: '" .. name .. "' is not in the level's palette")
         return
     end
     local before = #units_at(x, y)
-    placetile(key, x, y, 0, dir)
+    if key == name then
+        -- Like clicking an existing level, path or special object: open its setup menu instead of stacking another
+        for _, unitid in ipairs(units_at(x, y)) do
+            if mmf.newObject(unitid).strings[UNITNAME] == name then
+                changetile(name, x, y, layer or 0, dir, unitid)
+                eval_result("opened the setup of the " .. name .. " at " .. x .. "," .. y)
+                return
+            end
+        end
+    end
+    placetile(key, x, y, layer or 0, dir)
+    editor_changed()
     if #units_at(x, y) > before then
         eval_result("placed " .. name)
     else
@@ -213,6 +348,7 @@ function eval_erase(x, y)
     for _, unitid in ipairs(found) do
         removetile(unitid, x, y)
     end
+    editor_changed()
     eval_result("erased " .. #found .. " objects")
 end
 
